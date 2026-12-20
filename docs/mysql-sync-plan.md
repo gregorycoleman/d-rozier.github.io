@@ -50,4 +50,11 @@
 - Restore the database backup once, to prove it works.
 
 ## Status
-- None open. Database: MariaDB 10.11.19 on port 3306. Next: run the connection test on WSL and one Mac.
+- Done: connection test on WSL (MariaDB 10.11.19, port 3306), `server/server.py`, its tests and `server/start.sh`.
+- Next: run the tests against the NAS, then add sync to `index.html` (step 4). The connection test on a Mac is still to do.
+
+## Built so far, where it adds to the plan
+- Tables are named `journal_items`, `journal_image_parts` and `journal_meta`. The tests use their own `test_…` tables in the same database and delete them, so no second database is needed.
+- JSON over 256 KB is stored compressed, to stay under the server's 1 MB message limit.
+- Images are stored under the SHA-256 of their contents, so the same image is never stored twice. Items refer to them by that name.
+- Images that nothing refers to any more aren't deleted yet. Decide how in the images part of step 4.
