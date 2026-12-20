@@ -1,7 +1,6 @@
 """Checks that this computer can reach and use the journal database on the NAS.
 
-Run:  Mac      python3 db_test.py
-      Windows  py db_test.py
+Run from the repo folder, on Mac or WSL:  python3 server/db_test.py
 
 It asks for the connection details and doesn't save them. It creates one small
 test table named conn_test_ plus 8 random characters, then deletes it and any left
