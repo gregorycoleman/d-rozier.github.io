@@ -2,7 +2,7 @@
 
 A small program that runs on your own computer, serves the trading journal at <http://localhost:8765> and saves to a MariaDB or MySQL database, so several computers can share one journal.
 
-> **Not finished yet:** the server works, but the journal page doesn't use it yet. It still saves only in the browser. See the [plan](../docs/mysql-sync-plan.md).
+The journal saves in your browser first, as before, then syncs in the background. It keeps working if the server or the NAS is unreachable, and catches up later. The public site never syncs. How it works: [sync plan](../docs/journal-sync-plan.md).
 
 ## What you need
 
@@ -59,7 +59,27 @@ The first connection creates three tables: `journal_items`, `journal_image_parts
 
 To check the connection step by step, run `python3 server/db_test.py`. It asks for the details itself, and deletes the test table it makes.
 
-The journal looks empty at this address at first, because browsers store data separately for each address. Your existing journal is still at the old one.
+## 4. Move your journal over (once)
+
+The journal looks empty at <http://localhost:8765> at first, because browsers store data separately for each address. Your existing journal is still at the old one.
+
+1. On the computer with your journal, open it at the old address and use **Settings → Export backup (JSON)**.
+2. Start the server, open <http://localhost:8765>, and use **Settings → Restore backup** with that file.
+3. Wait until the badge at the bottom of the side menu says **Synced**.
+4. On each other computer, start the server and open <http://localhost:8765>. The journal downloads.
+
+If another computer has entries the first one doesn't, restore its backup there too. Backups merge, so nothing is duplicated.
+
+Keep the backup files until you've checked your totals.
+
+## Using it
+
+- The badge at the bottom of the side menu shows **Synced**, **N changes waiting** or **Can't reach the server**. **Settings → Sync** has the details and **Sync now**.
+- Changes from your other computers arrive every minute, and when you return to the tab.
+- If two computers change the same thing before syncing, the changes are merged. Text from both is kept, with a "from another computer" line between them. For anything else, the newer change wins.
+- **Delete everywhere** deletes your trades, notes and screenshots on every computer. **Reset this browser** clears only this browser's copy and downloads it again.
+- Keep exporting backups now and then. A deletion reaches every computer, and a backup is the way to undo it.
+- Close the server only when the badge says **Synced**. Unsent changes are kept in the browser either way, but other computers won't see them until this one syncs again.
 
 ## Run the tests
 

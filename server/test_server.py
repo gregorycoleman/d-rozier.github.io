@@ -12,6 +12,7 @@ import json
 import os
 import secrets
 import tempfile
+import time
 import threading
 import unittest
 
@@ -61,6 +62,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((status, saved["version"]), (200, 1))
         got = [i for i in self.changes(saved["change"] - 1) if i["key"] == "note:n1"][0]
         self.assertEqual((got["value"], got["deleted"]), (value, False))
+        self.assertLess(abs(got["updated"] / 1000 - time.time()), 120)
 
     def test_out_of_date_save_is_refused(self):
         self.put("day:2026-01-01", 0, {"a": 1})
@@ -145,7 +147,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/changes", headers={"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "same-origin"})[0], 200)
 
     def test_only_the_journal_files_are_served(self):
-        self.assertIn(b"<title>", self.call("GET", "/")[1])
+        page = self.call("GET", "/")[1]
+        self.assertIn(b"<title>", page)
+        self.assertEqual(page.count(b'<meta name="journal-sync" content="1">'), 1)
         self.assertEqual(self.call("GET", "/icon-192.png?v=2")[0], 200)
         for path in ("/server/.env", "/.env", "/server/server.py", "/.git/config", "/../server/.env", "/%2e%2e/LICENSE", "/LICENSE"):
             self.assertEqual(self.call("GET", path)[0], 404, path)

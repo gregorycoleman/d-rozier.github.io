@@ -1,5 +1,7 @@
 # Plan: make the journal page sync through the server (step 4)
 
+> **Status:** built as below. Tested in headless Chrome with two browser profiles against `server.py` and a temporary MariaDB. Not yet tested: two tabs of the journal open in one browser, and real use on the NAS and a Mac. Images deleted from the journal stay on the server.
+
 ## When sync is on
 - Only when the page comes from `server.py`. The server adds a marker to the page as it sends it, so the public site never tries to sync and works exactly as before.
 - IndexedDB stays the working copy: every change saves there first, as now, so the journal works when the NAS or the server is down.

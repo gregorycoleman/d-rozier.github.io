@@ -9,7 +9,8 @@ happen in index.html.
 
 API (JSON, this computer only):
   GET /api/status             {app, ok, db, change}
-  GET /api/changes?since=N    {db, items: [{key, value, version, change, deleted}], last, more}
+  GET /api/changes?since=N    {db, items: [{key, value, version, change, deleted, updated}], last, more}
+                              (updated: when the server saved it, in ms)
   PUT /api/items/<key>        {base, value} or {base, deleted: true}
                               200 {key, version, change}, or 409 with the newer item
   GET /api/images/<sha256>    the image
@@ -130,14 +131,16 @@ class Database:
         meta = dict(cur.fetchall())
         return {"db": str(meta["db_id"]), "change": meta["change"]}
 
+    COLUMNS = "item_key, value, version, change_no, deleted, ROUND(UNIX_TIMESTAMP(updated) * 1000)"
+
     @staticmethod
     def item(row):
-        return {"key": row[0], "value": unpack(row[1]), "version": row[2], "change": row[3], "deleted": bool(row[4])}
+        return {"key": row[0], "value": unpack(row[1]), "version": row[2], "change": row[3], "deleted": bool(row[4]), "updated": int(row[5])}
 
     def changes(self, since):
         with self.transaction() as cur:
             db = self.status(cur)["db"]
-            cur.execute(f"""SELECT item_key, value, version, change_no, deleted FROM {self.items}
+            cur.execute(f"""SELECT {self.COLUMNS} FROM {self.items}
                             WHERE change_no > %s ORDER BY change_no LIMIT {PAGE + 1}""", (since,))
             rows = cur.fetchall()
         items = [self.item(r) for r in rows[:PAGE]]
@@ -151,7 +154,7 @@ class Database:
             # become visible in order and no computer can skip one.
             cur.execute(f"SELECT n FROM {self.meta} WHERE name = 'change' FOR UPDATE")
             change = cur.fetchone()[0] + 1
-            cur.execute(f"SELECT item_key, value, version, change_no, deleted FROM {self.items} WHERE item_key = %s FOR UPDATE", (key,))
+            cur.execute(f"SELECT {self.COLUMNS} FROM {self.items} WHERE item_key = %s FOR UPDATE", (key,))
             row = cur.fetchone()
             if row:
                 now = self.item(row)
@@ -159,7 +162,7 @@ class Database:
                 if now["deleted"] == deleted and (deleted or now["value"] == value):
                     return True, now
             if base != (row[2] if row else 0):
-                return False, now if row else {"key": key, "value": None, "version": 0, "change": 0, "deleted": True}
+                return False, now if row else {"key": key, "value": None, "version": 0, "change": 0, "deleted": True, "updated": 0}
             version = base + 1
             cur.execute(f"""INSERT INTO {self.items} (item_key, value, version, change_no, deleted) VALUES (%s, %s, %s, %s, %s)
                             ON DUPLICATE KEY UPDATE value = VALUES(value), version = VALUES(version),
@@ -250,7 +253,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.refuse(404, "Not found.")
             name, kind = STATIC[url.path]
             with open(os.path.join(ROOT, name), "rb") as f:
-                return self.send(200, f.read(), kind, Cache_Control="no-cache")
+                data = f.read()
+            if name == "index.html":
+                data = self.server.page(data)
+            return self.send(200, data, kind, Cache_Control="no-cache")
         self.api(self.get, url)
 
     do_HEAD = do_GET
@@ -333,6 +339,10 @@ class Server(ThreadingHTTPServer):
     def __init__(self, db, port=PORT):
         super().__init__(("127.0.0.1", port), Handler)  # this computer only
         self.db = db
+
+    def page(self, html):
+        """Marks the page, so the journal knows to sync. The public site has no marker."""
+        return html.replace(b"<head>", b'<head>\n<meta name="journal-sync" content="1">', 1)
 
 
 def load_env(path=ENV):

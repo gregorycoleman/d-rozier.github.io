@@ -50,8 +50,8 @@
 - Restore the database backup once, to prove it works.
 
 ## Status
-- Done: connection test on WSL (MariaDB 10.11.19, port 3306), `server/server.py`, its tests and `server/start.sh`.
-- Next: run the tests against the NAS, then add sync to `index.html` (step 4). The connection test on a Mac is still to do.
+- Done: connection test on WSL (MariaDB 10.11.19, port 3306), `server/server.py`, its tests, `server/start.sh`, and sync in `index.html` (see `docs/journal-sync-plan.md`).
+- Next: run the tests against the NAS, move the journal over, and set up a Mac.
 
 ## Built so far, where it adds to the plan
 - Tables are named `journal_items`, `journal_image_parts` and `journal_meta`. The tests use their own `test_…` tables in the same database and delete them, so no second database is needed.

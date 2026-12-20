@@ -88,6 +88,18 @@ Database `trade-journal`, version 1, one object store `kv`. Keys carry a prefix:
 }
 ```
 
+### Sync (only when served by `server/server.py`)
+
+The server adds `<meta name="journal-sync">` to the page, which turns on the `Sync` module. Every `Store` write also marks its key as waiting (`Store.setHook`), and `Sync` sends it in the background. Writes that come from the server use `Store.setItem`, which doesn't mark anything. Sync's own records share the `kv` store:
+
+| Key | Value |
+|---|---|
+| `sync:meta` | `{ db, last }`: which database, and the last change number fetched |
+| `sync:b:<key>` | `{ v, val }`: version and value at the last sync, used for three-way merges. Screenshots keep only a fingerprint |
+| `sync:p:<key>` | Time of a change not yet sent |
+
+Gallery entries synced from another computer have `sha` instead of `blob`, and `gallerySrc` loads them from `/api/images/<sha>`. See [the sync plan](journal-sync-plan.md) and [the server README](../server/README.md).
+
 ### localStorage
 
 Display preferences only, all prefixed `tj.`: `tj.filters`, `tj.reportTab`, `tj.galSort`, `tj.kpiUnit`, `tj.calUnit`, `tj.timeBucket`, `tj.u.<chart>` (money or R per chart), and `tj.inst.seen` / `tj.inst.after` / `tj.inst.done` (Add to Home Screen prompts).

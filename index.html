@@ -832,34 +832,58 @@ const Store = (() => {
     t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
   });
   const reqP = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-  let warned = false;
-  function put(key, val) {
+  let warned = false, hook = () => {};
+  // quiet: a write made by sync itself, which mustn't be sent back to the server
+  function put(key, val, quiet) {
     if (mode !== "idb") return;
+    if (!quiet) hook(key);
     tx("readwrite", s => { s.put(val, key); }).catch(e => {
       if (!warned) { warned = true; UI.toast(e && e.name === "QuotaExceededError" ? "Browser storage is full — export a backup and delete old screenshots." : "Couldn't save to browser storage."); setTimeout(() => warned = false, 8000); }
     });
   }
-  function del(key) { if (mode === "idb") tx("readwrite", s => { s.delete(key); }).catch(() => {}); }
+  function del(key, quiet) { if (mode !== "idb") return; if (!quiet) hook(key); tx("readwrite", s => { s.delete(key); }).catch(() => {}); }
 
   async function init(cb) {
     onChange = cb;
     try {
       idb = await open();
-      const [keys, vals] = await tx("readonly", s => Promise.all([reqP(s.getAllKeys()), reqP(s.getAll())]));
-      keys.forEach((k, i) => {
-        const v = vals[i];
-        if (k === "settings") state.settings = v;
-        else if (k.startsWith("day:")) state.days[k.slice(4)] = v;
-        else if (k.startsWith("note:")) state.notes[k.slice(5)] = v;
-        else if (k.startsWith("gal:")) state.gallery[k.slice(4)] = v;
-        else if (k.startsWith("shot:")) state.shots[k.slice(5)] = v;
-      });
+      await load();
       mode = "idb";
       try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch {}
     } catch (e) { mode = "memory"; }
     state.loaded = true;
     onChange("all");
   }
+
+  async function load() {
+    const [keys, vals] = await tx("readonly", s => Promise.all([reqP(s.getAllKeys()), reqP(s.getAll())]));
+    state.settings = null;
+    for (const part of ["days", "notes", "gallery", "shots"]) for (const k of Object.keys(state[part])) delete state[part][k];
+    keys.forEach((k, i) => { if (k === "settings" || PART[k.split(":")[0]]) setState(k, vals[i]); });
+  }
+  // Re-read everything, after another tab changed it
+  async function reload() { if (mode !== "idb") return; await load(); onChange("all"); }
+
+  /* ----- Item by key, used by sync ----- */
+  const PART = { day: "days", note: "notes", gal: "gallery", shot: "shots" };
+  const split = key => { const i = key.indexOf(":"); return i < 0 ? [key, ""] : [key.slice(0, i), key.slice(i + 1)]; };
+  function getItem(key) { const [kind, id] = split(key); return kind === "settings" ? state.settings : (state[PART[kind]] || {})[id] ?? null; }
+  function setState(key, val) {
+    const [kind, id] = split(key);
+    if (kind === "settings") { state.settings = val; return; }
+    if (kind === "gal" && urls[id] && (!val || val.blob !== (state.gallery[id] || {}).blob)) { URL.revokeObjectURL(urls[id]); delete urls[id]; }
+    if (val == null) delete state[PART[kind]][id]; else state[PART[kind]][id] = val;
+  }
+  // Save a change that came from the server: stored here, not sent back
+  function setItem(key, val) { setState(key, val); if (val == null) del(key, true); else put(key, key.startsWith("gal:") ? val : clone(val), true); }
+  const itemKeys = () => [...(state.settings ? ["settings"] : []), ...Object.entries(PART).flatMap(([kind, part]) => Object.keys(state[part]).map(id => kind + ":" + id))];
+  async function readPrefix(prefix) {
+    if (mode !== "idb") return {};
+    const range = IDBKeyRange.bound(prefix, prefix + "\uffff");
+    const [keys, vals] = await tx("readonly", s => Promise.all([reqP(s.getAllKeys(range)), reqP(s.getAll(range))]));
+    return Object.fromEntries(keys.map((k, i) => [k, vals[i]]));
+  }
+  async function clearAll() { if (mode === "idb") await tx("readwrite", s => { s.clear(); }); }
 
   const clone = o => JSON.parse(JSON.stringify(o));
   function saveDay(date, doc) { state.days[date] = doc; put("day:" + date, clone(doc)); }
@@ -882,6 +906,7 @@ const Store = (() => {
     if (mode === "idb") {
       try { await tx("readwrite", s => { s.put(doc, "gal:" + id); }); }
       catch (e) { delete state.gallery[id]; throw new Error(e && e.name === "QuotaExceededError" ? "Browser storage is full." : "Couldn't save the image."); }
+      hook("gal:" + id);
     }
     return id;
   }
@@ -889,7 +914,7 @@ const Store = (() => {
   function deleteGallery(id) { if (urls[id]) { URL.revokeObjectURL(urls[id]); delete urls[id]; } delete state.gallery[id]; del("gal:" + id); }
   function gallerySrc(g) {
     if (g.img) return g.img;
-    if (!g.blob) return "";
+    if (!g.blob) return g.sha ? "/api/images/" + g.sha : ""; // synced from another computer
     const id = g.id || Object.keys(state.gallery).find(k => state.gallery[k] === g);
     if (id && urls[id]) return urls[id];
     const u = URL.createObjectURL(g.blob); if (id) urls[id] = u; return u;
@@ -905,7 +930,14 @@ const Store = (() => {
   }
   async function exportAll() {
     const gallery = {};
-    for (const [id, g] of Object.entries(state.gallery)) { const { blob, ...rest } = g; gallery[id] = { ...rest, img: g.img || (blob ? await blobToDataURL(blob) : null) }; }
+    let missing = 0;
+    for (const [id, g] of Object.entries(state.gallery)) {
+      const { blob, sha, ...rest } = g; let img = g.img || (blob ? await blobToDataURL(blob) : null);
+      if (!img && sha) img = await fetch("/api/images/" + sha).then(r => r.ok ? r.blob() : null).then(b => b && blobToDataURL(b)).catch(() => null);
+      if (!img) missing++;
+      gallery[id] = { ...rest, img };
+    }
+    if (missing) UI.toast(missing + " image" + (missing === 1 ? " is" : "s are") + " missing from this backup: they couldn't be downloaded from the server.");
     return { app: "trading-journal", version: 2, exported: new Date().toISOString(), days: state.days, settings: settings(), notes: state.notes, gallery, shots: state.shots };
   }
   function importGallery(id, g) {
@@ -914,7 +946,230 @@ const Store = (() => {
     if (img && img.startsWith("data:")) doc.blob = dataURLToBlob(img); else if (img) doc.img = img;
     state.gallery[id] = doc; put("gal:" + id, doc); return true;
   }
-  return { init, state, saveDay, deleteDay, saveSettings, saveNote, deleteNote, getShot, saveShot, addGallery, updateGallery, deleteGallery, gallerySrc, exportAll, importGallery, get mode() { return mode; } };
+  return { init, reload, getItem, setItem, itemKeys, readPrefix, clearAll, dataURLToBlob, setHook: f => hook = f, changed: kind => onChange(kind),
+    put: (key, val) => put(key, val, true), del: key => del(key, true), state, saveDay, deleteDay, saveSettings, saveNote, deleteNote, getShot, saveShot, addGallery, updateGallery, deleteGallery, gallerySrc, exportAll, importGallery, get mode() { return mode; } };
+})();
+
+/* ===== Sync with server.py =====
+   On only when the page comes from server.py (it adds <meta name="journal-sync">).
+   IndexedDB stays the working copy. Records kept alongside it:
+     sync:meta          { db, last }   which database, and the last change number fetched
+     sync:b:<key>       { v, val }     version and value at the last sync, for three-way merges
+     sync:p:<key>       time           changed here and not yet sent
+   See docs/journal-sync-plan.md. */
+const Sync = (() => {
+  const on = !!document.querySelector('meta[name="journal-sync"]');
+  const status = { state: "start", waiting: 0, lastOk: 0, error: "" };
+  let meta = { db: null, last: 0 }, base = {}, pend = {};
+  let running = false, again = false, timer = null, stale = false;
+  const tab = "BroadcastChannel" in window ? new BroadcastChannel("journal-sync") : null;
+  const TEXT = new Set(["plan", "review", "body", "notes", "desc", "caption"]);
+  const listeners = [];
+
+  class Offline extends Error {}
+  async function api(method, path, body) {
+    let r;
+    try {
+      r = await fetch(path, { method, cache: "no-store", headers: body instanceof Blob ? {} : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body) });
+    } catch (e) { throw new Offline("Can't reach the journal server. Is it running?"); }
+    if (r.status === 503) throw new Offline("The server can't reach the database.");
+    const data = (r.headers.get("Content-Type") || "").includes("json") ? await r.json() : null;
+    if (r.status >= 400 && r.status !== 409 && r.status !== 413) throw new Error((data && data.error) || "Server error " + r.status);
+    return { status: r.status, body: data };
+  }
+
+  /* ----- Values as the server stores them ----- */
+  const fp = s => "fp:" + Core.hash(s) + ":" + s.length; // screenshots are compared by fingerprint, not stored twice
+  function wire(key) {
+    const v = Store.getItem(key);
+    if (v == null) return null;
+    if (key.startsWith("shot:")) return { img: v };
+    if (key.startsWith("gal:")) { const { blob, img, id, up, ...rest } = v; return rest; }
+    return v;
+  }
+  const kept = (key, val) => val && key.startsWith("shot:") ? { img: fp(val.img) } : val;
+  function unwire(key, val) {
+    if (val == null) return null;
+    if (key.startsWith("shot:")) return val.img;
+    if (key.startsWith("gal:")) { const cur = Store.getItem(key); return cur && cur.blob && cur.sha === val.sha ? { ...val, blob: cur.blob, up: cur.up } : { ...val }; }
+    return val;
+  }
+  const same = (a, b) => stable(a) === stable(b);
+  const stable = v => v === undefined ? "u" : JSON.stringify(v, (k, x) => x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(n => [n, x[n]])) : x);
+  const isObj = x => x && typeof x === "object" && !Array.isArray(x);
+
+  /* ----- Merging. b = the last synced value (undefined if unknown), l = this computer's, r = the server's ----- */
+  function merge(b, l, r, newer, field) {
+    if (same(l, r)) return l;
+    if (b !== undefined) { if (same(b, l)) return r; if (same(b, r)) return l; }
+    if (l == null) return r; // an edit beats a deletion
+    if (r == null) return l;
+    if (Array.isArray(l) && Array.isArray(r)) return mergeList(Array.isArray(b) ? b : undefined, l, r, newer, field);
+    if (isObj(l) && isObj(r)) {
+      const out = {};
+      for (const k of new Set([...Object.keys(l), ...Object.keys(r)])) { const v = merge(isObj(b) ? b[k] : undefined, l[k], r[k], newer, k); if (v !== undefined) out[k] = v; }
+      return out;
+    }
+    if (typeof l === "string" && typeof r === "string" && TEXT.has(field)) return joinText(typeof b === "string" ? b : "", l, r);
+    return newer === "here" ? l : r;
+  }
+  function joinText(b, l, r) {
+    if (l.includes(r)) return l;
+    if (r.includes(l)) return r;
+    if (b && l.startsWith(b) && r.startsWith(b)) return b + l.slice(b.length) + r.slice(b.length);
+    return l + "\n\n— from another computer —\n" + r;
+  }
+  function mergeList(b, l, r, newer, field) {
+    const idOf = x => isObj(x) ? (x.k ?? x.id) : typeof x === "string" || typeof x === "number" ? "=" + x : undefined;
+    if ([l, r, b || []].some(list => list.some(x => idOf(x) === undefined))) return newer === "here" ? l : r;
+    const map = list => new Map((list || []).map(x => [idOf(x), x]));
+    const bm = b ? map(b) : null, rm = map(r), lm = map(l), out = [];
+    // On one side only: added there (keep), or deleted on the other side (drop, unless it was also edited)
+    const keep = (id, x) => !bm || !bm.has(id) || !same(bm.get(id), x);
+    for (const x of l) { const id = idOf(x); if (rm.has(id)) out.push(merge(bm ? bm.get(id) : undefined, x, rm.get(id), newer, field)); else if (keep(id, x)) out.push(x); }
+    for (const x of r) { const id = idOf(x); if (!lm.has(id) && keep(id, x)) out.push(x); }
+    return out;
+  }
+
+  /* ----- Records ----- */
+  async function load() {
+    const recs = await Store.readPrefix("sync:");
+    meta = recs["sync:meta"] || { db: null, last: 0 }; base = {}; pend = {};
+    for (const [k, v] of Object.entries(recs)) { if (k.startsWith("sync:b:")) base[k.slice(7)] = v; else if (k.startsWith("sync:p:")) pend[k.slice(7)] = v; }
+  }
+  const saveBase = key => Store.put("sync:b:" + key, base[key]);
+  const sent = key => { delete pend[key]; Store.del("sync:p:" + key); };
+
+  // A local change, from Store
+  function touch(key) {
+    if (key.startsWith("sync:")) return;
+    pend[key] = Date.now(); Store.put("sync:p:" + key, pend[key]);
+    if (tab) tab.postMessage("changed");
+    paint(); schedule(1000);
+  }
+
+  /* ----- One item ----- */
+  const changedKinds = new Set();
+  function apply(key, val) {
+    Store.setItem(key, unwire(key, val));
+    changedKinds.add(key.startsWith("note:") ? "notes" : key === "settings" ? "settings" : "days");
+  }
+  // The server's copy of an item, from /api/changes or a refused save
+  function resolve(key, item) {
+    const remote = item.deleted ? null : item.value;
+    if (!pend[key]) apply(key, remote);
+    else {
+      const local = wire(key), b = base[key], newer = pend[key] > (item.updated || 0) ? "here" : "there";
+      let out;
+      if (key.startsWith("shot:")) out = same(merge(b ? b.val : undefined, kept(key, local), kept(key, remote), newer), kept(key, remote)) ? remote : local;
+      else out = merge(b ? b.val : undefined, local, remote, newer);
+      if (!same(out, local)) apply(key, out);
+      if (same(kept(key, out), kept(key, remote))) sent(key);
+    }
+    base[key] = { v: item.version, val: kept(key, remote) }; saveBase(key);
+  }
+
+  // A gallery image goes up before the entry that names it. `up` records which database has it.
+  async function upload(key) {
+    const g = Store.getItem(key);
+    const blob = g && (g.blob || (g.img && g.img.startsWith("data:") ? Store.dataURLToBlob(g.img) : null));
+    if (!blob || (g.sha && g.up === meta.db)) return;
+    const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()))].map(x => x.toString(16).padStart(2, "0")).join("");
+    await api("PUT", "/api/images/" + sha, blob);
+    const { img, ...rest } = Store.getItem(key) || g;
+    Store.setItem(key, { ...rest, blob, sha, type: blob.type || "image/png", up: meta.db });
+  }
+
+  async function push(key) {
+    for (let tries = 0; tries < 5 && pend[key]; tries++) {
+      const t0 = pend[key];
+      if (key.startsWith("gal:")) await upload(key);
+      const local = wire(key), b = base[key] || { v: 0, val: null };
+      if (local == null && !b.v) { sent(key); return; }
+      if (b.v && same(kept(key, local), b.val)) { sent(key); return; }
+      const res = await api("PUT", "/api/items/" + encodeURIComponent(key), local == null ? { base: b.v, deleted: true } : { base: b.v, value: local });
+      if (res.status === 200) { base[key] = { v: res.body.version, val: kept(key, local) }; saveBase(key); if (pend[key] === t0) sent(key); return; }
+      if (res.status === 413) { status.error = "Too large to sync: " + key; return; } // stays waiting
+      resolve(key, res.body); // 409: someone else saved first
+    }
+  }
+
+  async function pull() {
+    for (;;) {
+      const page = (await api("GET", "/api/changes?since=" + meta.last)).body;
+      if (page.db !== meta.db) { await startOver(page.db); continue; }
+      for (const item of page.items) { const b = base[item.key]; if (!b || b.v < item.version) resolve(item.key, item); }
+      meta.last = page.last; Store.put("sync:meta", meta);
+      if (!page.more) return;
+    }
+  }
+  // First connection, or the database was replaced: fetch everything, and treat everything here as unsent
+  async function startOver(db) {
+    for (const k of Object.keys(base)) Store.del("sync:b:" + k);
+    base = {}; meta = { db, last: 0 }; Store.put("sync:meta", meta);
+    const now = Date.now();
+    for (const k of Store.itemKeys()) if (!pend[k]) { pend[k] = now; Store.put("sync:p:" + k, now); }
+  }
+
+  async function cycle() {
+    if (!on || Store.mode !== "idb" || document.visibilityState !== "visible") return;
+    if (running) { again = true; return; }
+    running = true; clearTimeout(timer);
+    const run = async () => {
+      if (stale) { stale = false; await Store.reload(); }
+      await load();
+      status.state = "busy"; status.error = ""; paint();
+      await pull();
+      const keys = Object.keys(pend);
+      await Promise.all([0, 1, 2, 3].map(async () => { while (keys.length) await push(keys.shift()); }));
+      status.state = "ok"; status.lastOk = Date.now();
+    };
+    try {
+      if (navigator.locks) await navigator.locks.request("journal-sync", { ifAvailable: true }, lock => lock ? run() : null); // one tab at a time
+      else await run();
+    } catch (e) {
+      status.state = e instanceof Offline ? "offline" : "error"; status.error = e.message;
+    } finally {
+      running = false;
+      if (changedKinds.size) { if (tab) tab.postMessage("changed"); const kinds = [...changedKinds]; changedKinds.clear(); Store.changed(kinds.length > 1 ? "all" : kinds[0]); }
+      paint();
+      if (again) { again = false; schedule(300); }
+    }
+  }
+  function schedule(ms) { clearTimeout(timer); timer = setTimeout(cycle, ms); }
+
+  /* ----- On screen ----- */
+  function pill() {
+    const n = Object.keys(pend).length, s = status.state;
+    const [dot, text] = s === "offline" || s === "error" ? ["warn", s === "offline" ? "Can't reach the server" : "Sync problem"]
+      : n ? ["", n + " change" + (n === 1 ? "" : "s") + " waiting"] : s === "ok" ? ["ok", "Synced"] : ["", "Syncing…"];
+    return `<a class="store-pill" href="#config" title="${esc(status.error || "Synced through the journal server. Details in Settings.")}"><i class="dot ${dot}"></i>${text}${n && dot === "warn" ? " · " + n + " waiting" : ""}</a>`;
+  }
+  function card() {
+    const n = Object.keys(pend).length, ago = status.lastOk ? new Date(status.lastOk).toLocaleTimeString() : "not yet";
+    return `<div class="t2 small">This journal syncs with your other computers through the journal server. Changes save here first, so you can keep working if the server is unreachable.</div>
+      <div class="kv"><div><div class="k">Status</div><div class="v small">${pill()}</div></div><div><div class="k">Last synced</div><div class="v small">${esc(ago)}</div></div><div><div class="k">Waiting to send</div><div class="v small">${n}</div></div></div>
+      ${status.error ? `<div class="small loss">${esc(status.error)}</div>` : ""}
+      <div class="row"><button class="btn" id="sync-now">Sync now</button></div>`;
+  }
+  function paint() {
+    const p = $("#store-status"); if (p) p.innerHTML = pill();
+    const c = $("#sync-card"); if (c) { c.innerHTML = card(); $("#sync-now", c).onclick = () => cycle(); }
+    listeners.forEach(f => f());
+  }
+
+  function start() {
+    if (!on || Store.mode !== "idb") return;
+    Store.setHook(touch);
+    if (tab) tab.onmessage = () => { stale = true; };
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") cycle(); });
+    window.addEventListener("online", () => cycle());
+    setInterval(cycle, 60000);
+    cycle();
+  }
+  const waiting = () => Object.keys(pend).length;
+  return { on, start, cycle, pill, card, paint, status, waiting, onPaint: f => listeners.push(f), merge };
 })();
 
 /* ===== App ===== */
@@ -1136,7 +1391,7 @@ function renderShell() {
   $("#nav").innerHTML = PAGES.map(([k, l]) => `<a href="#${k}" class="${App.route === k ? "active" : ""}" title="${l}">${icon(k)}<span>${l}</span></a>`).join("") +
     `<div class="nav-sec">Folders</div>` + FOLDERS.map(([k, l, f]) => `<a href="#${k}" data-folder-drop="${f}" class="${App.route === k ? "active" : ""}" title="${l} — drop images here">${icon(FOLDER_ICON[f])}<span>${l}</span><em class="nav-count">${(counts[f] || 0) + (App.uploading[f] || 0)}</em></a>`).join("");
   const m = Store.mode;
-  $("#store-status").innerHTML = (m === "idb" ? '<span class="store-pill" title="Your data never leaves this device. Export a backup from Settings."><i class="dot ok"></i>Saved privately in this browser</span>'
+  $("#store-status").innerHTML = Sync.on && m === "idb" ? Sync.pill() : (m === "idb" ? '<span class="store-pill" title="Your data never leaves this device. Export a backup from Settings."><i class="dot ok"></i>Saved privately in this browser</span>'
     : '<span class="store-pill"><i class="dot"></i>Not saved (browser storage blocked)</span>');
 }
 
@@ -1729,11 +1984,13 @@ function pageConfig(c) {
     <div class="card"><div class="card-h"><h3>Mistake tags</h3></div><div class="card-b"><label class="f">One per line<textarea id="cfg-mistakes" style="min-height:170px">${esc(st.mistakes.join("\n"))}</textarea></label></div></div>
     <div class="card"><div class="card-h"><h3>Emotion tags</h3></div><div class="card-b"><label class="f">One per line<textarea id="cfg-emotions" style="min-height:110px">${esc(st.emotions.join("\n"))}</textarea></label></div></div>
     </div>
+    ${Sync.on && Store.mode === "idb" ? `<div class="card"><div class="card-h"><h3>Sync</h3></div><div class="card-b" id="sync-card" style="display:flex;flex-direction:column;gap:12px">${Sync.card()}</div></div>` : ""}
     <div class="card"><div class="card-h"><h3>Your data</h3></div><div class="card-b" style="display:flex;flex-direction:column;gap:12px">
       <div class="t2 small">${Store.mode === "cloud" ? "Your journal is saved privately to your Claude account, so it's there on any device where you open this page." : Store.mode === "idb" ? "Your journal is saved privately in this browser — nothing is uploaded anywhere. Export a backup regularly (it includes your screenshots), and use it to move your journal to another computer." : "Storage isn't available here — data will be lost when you close the page. Export a backup."}
       ${App.fills.length} executions · ${App.trades.length} trades · ${Object.keys(Store.state.days).length} days</div>
       <div class="row"><button class="btn" id="cfg-backup">Export backup (JSON)</button><label class="btn">Restore backup<input type="file" id="cfg-restore" accept=".json,application/json" hidden></label><button class="btn" id="cfg-csv">Export trades (CSV)</button></div>
-      <div class="row"><input class="inp" id="cfg-del-confirm" placeholder="Type DELETE to wipe all data"><button class="btn danger" id="cfg-del">Delete all data</button></div>
+      <div class="row"><input class="inp" id="cfg-del-confirm" placeholder="Type DELETE to wipe all data"><button class="btn danger" id="cfg-del">${Sync.on ? "Delete everywhere" : "Delete all data"}</button></div>
+      ${Sync.on && Store.mode === "idb" ? `<div class="row"><button class="btn" id="cfg-reset">Reset this browser</button><span class="small muted">Clears this browser's copy and downloads the journal again.</span></div>` : ""}
     </div></div>
   </div>`;
   $$("[data-inst]", c).forEach(inp => inp.onchange = () => {
@@ -1751,12 +2008,19 @@ function pageConfig(c) {
   $("#cfg-backup", c).onclick = exportBackup;
   $("#cfg-csv", c).onclick = () => exportTradesCSV(App.trades);
   $("#cfg-restore", c).onchange = e => restoreBackup(e.target.files[0]);
+  if ($("#sync-now", c)) Sync.paint();
+  if ($("#cfg-reset", c)) $("#cfg-reset", c).onclick = async e => {
+    const b = e.currentTarget, n = Sync.waiting();
+    if (n) { UI.toast(`${n} change${n === 1 ? " hasn't" : "s haven't"} reached the server yet. Sync first, or they'll be lost.`); Sync.cycle(); return; }
+    if (!b.dataset.armed) { b.dataset.armed = 1; b.textContent = "Click again to reset"; return; }
+    await Store.clearAll(); location.reload();
+  };
   $("#cfg-del", c).onclick = () => {
     if ($("#cfg-del-confirm").value.trim() !== "DELETE") { UI.toast("Type DELETE first"); return; }
     for (const d of Object.keys(Store.state.days)) Store.deleteDay(d);
     App.trades.forEach(t => Store.saveShot(t.id, null));
     for (const n of Object.keys(Store.state.notes)) Store.deleteNote(n);
-    recompute(); UI.toast("All trade data deleted");
+    recompute(); UI.toast(Sync.on ? "All trade data deleted here; it's being deleted on your other computers" : "All trade data deleted");
   };
 }
 
@@ -2192,7 +2456,7 @@ function boot() {
     const ae = document.activeElement;
     if ((kind === "days" || kind === "settings") && ae && (ae.tagName === "TEXTAREA" || (ae.classList && ae.classList.contains("rule-inp")))) { App.fillsDirty = true; return; }
     recompute();
-  });
+  }).then(() => Sync.start());
 }
 document.addEventListener("DOMContentLoaded", boot);
 
