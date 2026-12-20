@@ -4,10 +4,12 @@ Run:  Mac      python3 db_test.py
       Windows  py db_test.py
 
 It asks for the connection details and doesn't save them. It creates one small
-test table, then deletes it. It doesn't touch any other table.
+test table named conn_test_ plus 8 random characters, then deletes it and any left
+by an earlier failed run. It doesn't touch any other table.
 """
-import getpass, json, os, secrets, socket, subprocess, sys, time
+import getpass, json, os, re, secrets, socket, subprocess, sys, time
 
+PIECE = 256 * 1024  # bytes of image per message
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -61,6 +63,24 @@ def greeting(host, port):
     ok(f"Reached the database server in {ms} ms, version {version}")
 
 
+def tidy(connect):
+    """Delete this test's tables, including any left by an earlier failed run.
+
+    Uses a new connection, because a failed step may have closed the old one.
+    """
+    try:
+        con = connect()
+        cur = con.cursor()
+        cur.execute("SHOW TABLES")
+        mine = [row[0] for row in cur.fetchall() if re.fullmatch(r"conn_test_[0-9a-f]{8}", row[0])]
+        for name in mine:
+            cur.execute(f"DROP TABLE {name}")
+        con.close()
+        ok(f"Removed {len(mine)} test table{'' if len(mine) == 1 else 's'}")
+    except Exception as e:
+        print(f"  NOTE  Couldn't remove the test tables: {type(e).__name__} {e.args}")
+
+
 def load_pymysql():
     """Import PyMySQL, installing it into a private folder beside this file if needed."""
     try:
@@ -108,29 +128,41 @@ def main():
     seen_as, packet = ca.fetchone()
     ok(f"Logged in. The NAS sees this computer as {seen_as}")
 
+    print(f"        Largest message the server accepts: {packet / 1048576:g} MB")
+
     table = "conn_test_" + secrets.token_hex(4)
+    step = "create a table"
     try:
-        ca.execute(f"CREATE TABLE {table} (k VARCHAR(100) COLLATE utf8mb3_bin PRIMARY KEY, v LONGTEXT, img LONGBLOB, version INT) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3")
         try:
+            ca.execute(f"CREATE TABLE {table} (k VARCHAR(100) COLLATE utf8mb3_bin PRIMARY KEY, v LONGTEXT, version INT, img MEDIUMBLOB) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3")
             # JSON escapes accents and emoji to plain ASCII, so utf8mb3 can hold them
-            text, image = "Plan: café € 📈", os.urandom(2 * 1024 * 1024)
-            ca.execute(f"INSERT INTO {table} VALUES ('day:test', %s, %s, 1)", (json.dumps(text), image))
-            cb.execute(f"SELECT v, img FROM {table}")
-            v, img = cb.fetchone()
-            if json.loads(v) != text or img != image:
-                fail("Data came back different from what was saved.")
-            ok("Saved and read back text, emoji and a 2 MB image")
+            step, text = "save text", "Plan: café € 📈"
+            ca.execute(f"INSERT INTO {table} VALUES ('day:test', %s, 1, NULL)", (json.dumps(text),))
+            cb.execute(f"SELECT v FROM {table} WHERE k = 'day:test'")
+            if json.loads(cb.fetchone()[0]) != text:
+                fail("Text came back different from what was saved.")
+            ok("Saved and read back text with accents and emoji")
+
+            # Images go in pieces, so they fit whatever size limit the server has
+            step, image = "save an image", os.urandom(2 * 1024 * 1024)
+            for n in range(0, len(image), PIECE):
+                ca.execute(f"INSERT INTO {table} VALUES (%s, NULL, 1, %s)", (f"img:{n // PIECE:04d}", image[n:n + PIECE]))
+            step = "read the image back"
+            cb.execute(f"SELECT img FROM {table} WHERE k LIKE 'img:%' ORDER BY k")
+            if b"".join(row[0] for row in cb.fetchall()) != image:
+                fail("The image came back different from what was saved.")
+            ok("Saved and read back a 2 MB image, in pieces")
+
+            step = "check for an out-of-date save"
             sql = f"UPDATE {table} SET version = 2 WHERE k = 'day:test' AND version = 1"
             first, second = ca.execute(sql), cb.execute(sql)
             if (first, second) != (1, 0):
                 fail("The out-of-date check didn't work.", f"Got {first}, {second}; expected 1, 0.")
             ok("A second, out-of-date save is refused")
-        finally:
-            ca.execute(f"DROP TABLE {table}")
-        ok("Test table removed")
-    except pymysql.err.MySQLError as e:
-        fail(f"Database error: {e.args[-1]}", "Check the user has all privileges on this database.")
-    ok(f"Largest single upload allowed: {packet // (1024 * 1024)} MB")
+        except pymysql.err.MySQLError as e:
+            fail(f"Couldn't {step}: {type(e).__name__} {e.args}")
+    finally:
+        tidy(connect)
     print("\nAll good. This computer can use the database.")
 
 

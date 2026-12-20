@@ -10,6 +10,7 @@
 - Create a `journal` database (`utf8mb3_general_ci`) and a user limited to it. Text is stored as escaped JSON, so emoji and accents still work, and keys are case-sensitive. Turn on TCP/IP connections and note the port.
 - Allow the database port from Tailscale only, with no router ports open.
 - Tables: `items` (key, value, version, change number, deleted), `images`, and a counter for change numbers.
+- Images are stored in 256 KB pieces, so they fit the server's message size limit without changing its settings.
 - Add the database to your NAS backups.
 
 ## `server.py`, the same file on Mac and Windows
