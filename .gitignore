@@ -4,4 +4,4 @@
 # Sync server: local Python setup and the database password
 .venv/
 __pycache__/
-server/config.json
+.env

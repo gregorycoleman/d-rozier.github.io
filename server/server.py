@@ -2,7 +2,7 @@
 
 Runs on your own computer, serves the journal page at http://localhost:8765 and
 keeps it in step with a MariaDB or MySQL database. Start it with server/start.sh.
-The connection details are in server/config.json, which Git ignores.
+The connection details are in server/.env, which Git ignores. See server/README.md.
 
 It stores and hands out data only. Building trades, statistics and merging all
 happen in index.html.
@@ -17,7 +17,6 @@ API (JSON, this computer only):
 """
 import base64
 import contextlib
-import getpass
 import hashlib
 import json
 import os
@@ -34,7 +33,7 @@ import pymysql
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-CONFIG = os.path.join(HERE, "config.json")
+ENV = os.path.join(HERE, ".env")
 PORT = 8765  # browsers store data per address, port included, so keep this the same
 
 PIECE = 256 * 1024             # image bytes per database message (the server's limit may be 1 MB)
@@ -336,23 +335,28 @@ class Server(ThreadingHTTPServer):
         self.db = db
 
 
-def ask(label, default):
-    return input(f"{label}{f' [{default}]' if default else ''}: ").strip() or default
-
-
-def load_config():
-    if not os.path.exists(CONFIG):
-        print("First run. Enter the database details; they're saved in server/config.json.\n")
-        host = ""
-        while not host:
-            host = ask("NAS address (Tailscale name, 100.x or local address)", "")
-        config = {"host": host, "port": int(ask("Port", "3306")), "user": ask("Database user", "journal"),
-                  "database": ask("Database name", "journal"), "password": getpass.getpass("Password (hidden as you type): ")}
-        with open(os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-            json.dump(config, f, indent=2)
-        print()
-    with open(CONFIG, encoding="utf-8") as f:
-        return json.load(f)
+def load_env(path=ENV):
+    """Read the connection details. Values are used exactly as written after the =."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            lines = [line.strip() for line in f]
+    except FileNotFoundError:
+        sys.exit("server/.env is missing. Copy server/env.example to server/.env and fill in your database details.")
+    env = {"DB_PORT": "3306"}
+    for line in lines:
+        name, eq, value = line.partition("=")
+        if eq and not line.startswith("#"):
+            value = value.strip()
+            if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            env[name.strip()] = value
+    missing = [n for n in ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME") if not env.get(n)]
+    if missing:
+        sys.exit("Fill in " + ", ".join(missing) + " in server/.env.")
+    if not env["DB_PORT"].isdigit():
+        sys.exit("DB_PORT in server/.env must be a number.")
+    return {"host": env["DB_HOST"], "port": int(env["DB_PORT"]), "user": env["DB_USER"],
+            "password": env["DB_PASSWORD"], "database": env["DB_NAME"]}
 
 
 def already_running():
@@ -364,7 +368,7 @@ def already_running():
 
 
 def main():
-    db = Database(load_config())
+    db = Database(load_env())
     try:
         server = Server(db)
     except OSError as e:
@@ -377,7 +381,7 @@ def main():
             print("Database: connected")
     except pymysql.err.MySQLError as e:
         print(f"Database: can't connect ({e.args[-1]}). The journal still opens; it will keep trying."
-              "\nIf the details are wrong, edit or delete server/config.json and start again.")
+              "\nIf the details are wrong, edit server/.env and start again.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

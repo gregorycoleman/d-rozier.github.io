@@ -18,13 +18,13 @@
 - API: fetch changes since N, save an item (refused if your copy is out of date), and fetch or store an image.
 - Accepts connections only from its own computer, and rejects requests made by other websites.
 - The port is fixed, because a different port would look like an empty journal.
-- The database address and password live in `server/config.json`, kept out of Git. To switch between the Tailscale and local address, change it there.
+- The database address and password live in `server/.env`, kept out of Git. To switch between the Tailscale and local address, change it there.
 
 ## Starting it by hand
 - Run `./server/start.sh` in a terminal, the same on WSL and Mac.
 - It starts the program and shows the address, `http://localhost:8765`. You open the browser yourself. Press Ctrl+C or close the terminal to stop it.
 - On the Windows PC the program runs in WSL and the browser runs in Windows.
-- The first run installs PyMySQL and asks for the database details. Macs may need Python installed first.
+- The first run installs PyMySQL. Macs may need Python installed first. Setup steps are in `server/README.md`.
 - If it's already running, starting it again says so and exits.
 - If it stops while the journal is open, changes are kept in the browser and sent next time.
 - To update: pull your fork and start it again.

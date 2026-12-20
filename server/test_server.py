@@ -2,7 +2,7 @@
 
     server/.venv/bin/python server/test_server.py
 
-Uses the database in server/config.json, but only its own tables, named
+Uses the database in server/.env, but only its own tables, named
 test_ plus 8 random characters, which it deletes at the end.
 """
 import concurrent.futures
@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import secrets
+import tempfile
 import threading
 import unittest
 
@@ -20,8 +21,7 @@ import server
 class ServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with open(os.environ.get("JOURNAL_CONFIG", server.CONFIG), encoding="utf-8") as f:
-            cls.config = json.load(f)
+        cls.config = server.load_env(os.environ.get("JOURNAL_ENV", server.ENV))
         cls.db = server.Database(cls.config, f"test_{secrets.token_hex(4)}_")
         cls.srv = server.Server(cls.db, 0)
         cls.port = cls.srv.server_address[1]
@@ -147,7 +147,7 @@ class ServerTest(unittest.TestCase):
     def test_only_the_journal_files_are_served(self):
         self.assertIn(b"<title>", self.call("GET", "/")[1])
         self.assertEqual(self.call("GET", "/icon-192.png?v=2")[0], 200)
-        for path in ("/server/config.json", "/server/server.py", "/.git/config", "/../server/config.json", "/%2e%2e/LICENSE", "/LICENSE"):
+        for path in ("/server/.env", "/.env", "/server/server.py", "/.git/config", "/../server/.env", "/%2e%2e/LICENSE", "/LICENSE"):
             self.assertEqual(self.call("GET", path)[0], 404, path)
         status, _, r = self.call("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
         self.assertEqual((status, r.getheader("Location")), (302, f"http://localhost:{self.port}/"))
@@ -164,6 +164,26 @@ class ServerTest(unittest.TestCase):
             type(self).port = mine
             srv.shutdown()
             srv.server_close()
+
+
+class EnvTest(unittest.TestCase):
+    def load(self, text):
+        with tempfile.TemporaryDirectory(dir=server.HERE) as folder:
+            path = os.path.join(folder, ".env")
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            return server.load_env(path)
+
+    def test_values(self):
+        got = self.load("# note\r\n\r\nDB_HOST = nas \r\nDB_USER=me\r\nDB_PASSWORD=p#a=s s$1\"\r\nDB_NAME='journal'\r\n")
+        self.assertEqual(got, {"host": "nas", "port": 3306, "user": "me", "password": 'p#a=s s$1"', "database": "journal"})
+
+    def test_missing_details_are_named(self):
+        with open(os.path.join(server.HERE, "env.example"), encoding="utf-8") as f:
+            with self.assertRaisesRegex(SystemExit, "DB_HOST, DB_PASSWORD"):
+                self.load(f.read())
+        with self.assertRaisesRegex(SystemExit, "env.example"):
+            server.load_env(os.path.join(server.HERE, "nothing-here"))
 
 
 if __name__ == "__main__":
