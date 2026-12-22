@@ -279,6 +279,8 @@ label.f{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:60
 .lb-x{background:transparent;border-color:#444;color:#ddd}
 .lb-stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;gap:10px;padding:0 12px}
 .lb-stage img{max-width:calc(100% - 120px);max-height:100%;object-fit:contain;border-radius:6px;background:#111}
+.lb-stage{overflow:hidden;position:relative}.lb-stage img{position:relative;z-index:1;transform-origin:0 0;cursor:zoom-in;user-select:none;-webkit-user-drag:none}.lb-stage img.zoomed{cursor:grab}.lb-stage img.dragging{cursor:grabbing}.lb-nav{position:relative;z-index:2}
+.lb-zoomhint{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:3;font-size:12px;color:#bbb;background:rgba(0,0,0,.55);padding:4px 10px;border-radius:999px;pointer-events:none;white-space:nowrap}
 .lb-nav{width:48px;height:48px;border-radius:50%;border:1px solid #444;background:rgba(255,255,255,.06);color:#fff;font-size:26px;cursor:pointer;flex:none}
 .lb-nav:disabled{opacity:.25;cursor:default}
 .lb-bottom{display:flex;gap:10px;padding:12px 16px 18px;max-width:1000px;width:100%;margin:0 auto}
@@ -544,7 +546,7 @@ const Core = (() => {
     if (/^[\d.,]+-$/.test(s)) s = "-" + s.slice(0, -1);
     const lc = s.lastIndexOf(","), ld = s.lastIndexOf(".");
     // European style (1.234,56 or 12,5): comma is the decimal mark. A lone "1,234" stays US thousands.
-    if (lc > -1 && ld < lc && !(ld === -1 && /^-?\d{1,3}(,\d{3})+$/.test(s))) s = s.replace(/\./g, "").replace(",", ".");
+    if (lc > -1 && ld < lc && !(ld === -1 && /^[+-]?\d{1,3}(,\d{3})+$/.test(s))) s = s.replace(/\./g, "").replace(",", ".");
     else s = s.replace(/,/g, "");
     return s === "" ? NaN : +s;
   };
@@ -2328,6 +2330,29 @@ function openLightbox(folder, id, day) {
     Store.deleteGallery(g.id); const n = items[i + 1] || items[i - 1]; render(); n ? openLightbox(folder, n.id, day) : closeLightbox(); UI.toast("Image deleted");
   };
   lb.onclick = e => { if (e.target === lb || e.target.classList.contains("lb-stage")) closeLightbox(); };
+  setupLightboxZoom(lb);
+}
+// zoom: scroll wheel / trackpad pinch toward the cursor, drag to move, double-click to zoom in or reset
+function setupLightboxZoom(lb) {
+  const img = lb.querySelector(".lb-stage img"), stage = lb.querySelector(".lb-stage"); if (!img) return;
+  let s = 1, tx = 0, ty = 0, drag = null, moved = false;
+  stage.insertAdjacentHTML("beforeend", `<div class="lb-zoomhint">Scroll to zoom · drag to move · double-click to reset</div>`);
+  const apply = () => { img.style.transform = s === 1 ? "" : `translate(${tx}px, ${ty}px) scale(${s})`; img.classList.toggle("zoomed", s > 1); };
+  const zoomAt = (cx, cy, ns) => {
+    ns = Math.min(8, Math.max(1, ns)); const r = img.getBoundingClientRect(), bx = r.left - tx, by = r.top - ty;
+    const lx = (cx - bx - tx) / s, ly = (cy - by - ty) / s; s = ns;
+    if (s === 1) { tx = 0; ty = 0; } else { tx = cx - bx - s * lx; ty = cy - by - s * ly; }
+    apply();
+  };
+  stage.addEventListener("wheel", e => { e.preventDefault(); zoomAt(e.clientX, e.clientY, s * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015))); }, { passive: false });
+  img.addEventListener("dblclick", e => { e.preventDefault(); zoomAt(e.clientX, e.clientY, s > 1 ? 1 : 2.5); });
+  img.addEventListener("mousedown", e => { if (s === 1 || e.button !== 0) return; e.preventDefault(); drag = { x: e.clientX - tx, y: e.clientY - ty }; moved = false; img.classList.add("dragging"); });
+  const mm = e => { if (!drag) return; tx = e.clientX - drag.x; ty = e.clientY - drag.y; moved = true; apply(); };
+  const mu = () => { if (!drag) return; drag = null; img.classList.remove("dragging"); };
+  window.addEventListener("mousemove", mm); window.addEventListener("mouseup", mu);
+  img.addEventListener("click", e => { if (moved) { e.stopPropagation(); moved = false; } });
+  const obs = new MutationObserver(() => { if (!lb.contains(img)) { window.removeEventListener("mousemove", mm); window.removeEventListener("mouseup", mu); obs.disconnect(); } });
+  obs.observe(lb, { childList: true, subtree: true });
 }
 function closeLightbox() { $("#lightbox").classList.remove("on"); App.lightbox = null; }
 
@@ -2657,6 +2682,7 @@ const Imp = (() => {
   const MCODE = "FGHJKMNQUVXZ", MNAMES = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
   function cleanSymbol(raw) {
     let s = String(raw || "").toUpperCase().trim().replace(/^\//, "").replace(/[.:@][A-Z]+$/, "");
+    s = s.replace(/^[A-Z0-9_]+:(?=[A-Z])/, "").replace(/\d!$/, "");   // TradingView: CME_MINI:MES1! → MES, CME_MINI:MESH2027 → MESH7
     let m = s.replace(/\s+/g, "").match(/^([A-Z0-9]+?)([FGHJKMNQUVXZ])(\d{1,4})$/);
     if (m) return m[1] + m[2] + m[3].slice(-1);
     m = s.replace(/\s+/g, "").match(/^([A-Z0-9]+?)(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2,4})$/);
@@ -2696,7 +2722,7 @@ const Imp = (() => {
     qty: n => /^(qty|quantity|size|contracts|shares|lots|volume|orderqty|qtytofill|position size|positionsize|amount|units|tradesize|maxqty|stueck|stueckzahl|anzahl|menge|stk|nominal|kontrakte)$/.test(n) || has(n, "qty", "quantity", "contracts"),
     price: n => /(avgfillprice|averagefillprice|fillprice|avgprice|averageprice|execprice|executionprice|fillpx|avgpx|avgfill|tradeprice|fillavg)/.test(n) || /^(price|px|lastfillprice|lastprice|tradeprice|kurs|preis|ausfuehrungskurs|ausfuehrungspreis|durchschnittskurs)$/.test(n),
     symbol: n => /(symbol|contract|instrument|ticker|product|^sym$|security|^market$|^asset$|wertpapier|basiswert|^wkn$|^isin$|^bezeichnung$|^titel$|^produkt$)/.test(n),
-    time: n => /(updatetime|filltime|exectime|executiontime|lastupdate|lastfilltime|transacttime|timestamp|datetime|tradetime|executedat|filledat)/.test(n) || (n.includes("time") && !/(create|submit|sent|placed|expire|duration|force|zone)/.test(n)) || n === "time" || /^(zeit|uhrzeit|ausfuehrungszeit|zeitpunkt|ausfuehrungszeitpunkt|handelszeit|orderzeit|datumzeit|datumuhrzeit)$/.test(n),
+    time: n => /(updatetime|filltime|exectime|executiontime|lastupdate|lastfilltime|transacttime|timestamp|datetime|tradetime|executedat|filledat)/.test(n) || (n.includes("time") && !/(create|submit|sent|placed|placing|expire|duration|force|zone)/.test(n)) || n === "time" || /^(zeit|uhrzeit|ausfuehrungszeit|zeitpunkt|ausfuehrungszeitpunkt|handelszeit|orderzeit|datumzeit|datumuhrzeit)$/.test(n),
     date: n => (n.includes("date") && !n.includes("time") && !n.includes("expir") && !/(updated|update|created)/.test(n)) || n === "tradedate" || (n.includes("datum") && !n.includes("valuta") && !n.includes("zeit")) || n === "handelstag" || n === "schlusstag",
     account: n => /(account|acct|konto|depot)/.test(n),
     status: n => /(status|state)$/.test(n),
@@ -2720,7 +2746,7 @@ const Imp = (() => {
   // When several columns match, take the one that names the actual fill (e.g. execution_price over a limit "price").
   const PREFER = {
     price: n => /(avgfillprice|averagefillprice|fillprice|execprice|executionprice|executedprice|fillpx|avgpx|avgfill|fillavg)/.test(n),
-    time: n => /(filltime|exectime|executiontime|executedat|filledat|lastfilltime|transacttime)/.test(n)
+    time: n => /(filltime|exectime|executiontime|executedat|filledat|lastfilltime|transacttime|closingtime)/.test(n)
   };
   function byName(headers, data, keys) {
     const n = headers.map(norm), map = {}, used = new Set();
@@ -2786,6 +2812,17 @@ const Imp = (() => {
     const account = (opts.accountOverride || ("thinkorswim" + (acctNo ? " …" + acctNo.replace(/\D/g, "").slice(-4) : ""))).trim();
     const sectionAt = name => rows.findIndex(r => String(r[0] || r[1] || "").trim().toLowerCase() === name);
     let options = 0;
+    // statements saved without quotes split "1,000" into two cells: glue thousands back together until the row fits its header
+    const fit = (r, n) => {
+      r = r.slice();
+      while (r.length > n) {
+        let j = -1;
+        for (let k = 0; k < r.length - 1; k++) if (/(^|[\s+\-($])\d{1,3}$/.test(String(r[k]).trim()) && /^\d{3}(\D|$)/.test(String(r[k + 1]).trim())) { j = k; break; }
+        if (j < 0) break;
+        r.splice(j, 2, String(r[j]).trim() + "," + String(r[j + 1]).trim());
+      }
+      return r;
+    };
     const push = (side, qty, sym, price, time, o, c) => {
       const s = cleanSymbol(tosSymbol(sym));
       if (!s || !(qty > 0) || !(price > 0) || !time) { out.skipped++; return; }
@@ -2797,7 +2834,7 @@ const Imp = (() => {
       const h = rows[cb + 1].map(norm), ix = n => h.indexOf(n);
       const iD = ix("date"), iT = ix("time"), iTy = ix("type"), iRef = ix("ref"), iDesc = ix("description"), iMisc = ix("miscfees"), iComm = ix("commissionsfees");
       for (let i = cb + 2; i < rows.length; i++) {
-        const r = rows[i]; if (!r.some(c => String(c).trim())) break;
+        const r = fit(rows[i], h.length); if (!r.some(c => String(c).trim())) break;
         if (String(r[iTy] || "").trim().toUpperCase() !== "TRD") continue;
         const m = String(r[iDesc] || "").trim().match(/^(BOT|SOLD)\s+([+-]?[\d,]+)\s+(\S+)\s+@\s*([\d,.]+)\s*$/i);
         if (!m) { options++; continue; }
@@ -2813,7 +2850,7 @@ const Imp = (() => {
         const h = rows[th + 1].map(norm), ix = n => h.indexOf(n);
         const iT = ix("exectime"), iSide = ix("side"), iQ = ix("qty"), iSym = ix("symbol"), iType = ix("type"), iP = ix("price");
         for (let i = th + 2; i < rows.length; i++) {
-          const r = rows[i]; if (!r.some(c => String(c).trim())) break;
+          const r = fit(rows[i], h.length); if (!r.some(c => String(c).trim())) break;
           const type = String(r[iType] || "").trim().toUpperCase();
           if (type && type !== "STOCK" && type !== "FUTURE" && type !== "ETF") { options++; continue; }
           const side = sideOf(r[iSide]); if (!side) { out.skipped++; continue; }
